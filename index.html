@@ -22,7 +22,6 @@ img { max-width: 100%; }
 // Applies his last chosen theme before the first paint, so the app never flashes the other colours first.
 try { const t = localStorage.getItem('jaybti-theme'); if (t === 'light' || t === 'dark') document.documentElement.dataset.theme = t; } catch (e) {}
 </script>
-
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Tajawal:wght@500;700&family=Inter:wght@400;500;600;700&display=swap">
@@ -545,13 +544,15 @@ function data(p) {
     (l.backs || []).forEach(b => { if (bDest(l, b).k === 'month' && b.date >= p.from && b.date <= p.to) lent -= Number(b.amount) || 0; });
   });
   // Money borrowed from another pocket of his own ("سلفة", SAV.bor) adds to this month; paying it back takes it out again.
-  let bor = 0;
+  // A transfer to a fund (mv) works the same way but is never paid back; `moved` is that part alone, for the screens.
+  let bor = 0, moved = 0;
   (SAV.bor || []).forEach(x => {
+    if (x.mv && x.from === 'month' && x.date >= p.from && x.date <= p.to) moved += Number(x.amount) || 0;
     const s = x.to === 'month' ? 1 : x.from === 'month' ? -1 : 0; if (!s) return;
     if (x.date >= p.from && x.date <= p.to) bor += s * (Number(x.amount) || 0);
     (x.backs || []).forEach(r => { if (r.date >= p.from && r.date <= p.to) bor -= s * (Number(r.amount) || 0); });
   });
-  return { extraIn, commit, exps, spentVar, commitTotal, spent, saving, income, debtPaid, debtDue, lent, bor, left: income - spent - saving - debtPaid - lent + bor };
+  return { extraIn, commit, exps, spentVar, commitTotal, spent, saving, income, debtPaid, debtDue, lent, bor, moved, left: income - spent - saving - debtPaid - lent + bor };
 }
 // Money he lent to someone. It leaves the place it came from (this month, the savings or a fund) without being an
 // expense, and goes back to the same place when it is returned.
@@ -677,7 +678,7 @@ function budgetNote(cat) {
   return s > b ? `تجاوزت ميزانية ${n} بـ ${N(s - b)}` : s >= b * .8 ? `وصلت ${Y(pct(s, b))}٪ من ميزانية ${n}` : '';
 }
 function weeks(p, d) {
-  const perDay = Math.max(0, d.income - d.commitTotal - Math.max(0, d.saving) - d.debtPaid) / p.days;
+  const perDay = Math.max(0, d.income - d.commitTotal - Math.max(0, d.saving) - d.debtPaid - d.moved) / p.days;
   const out = [];
   for (let i = 0; i * 7 < p.days; i++) {
     const s = addDays(p.start, i * 7), len = Math.min(7, p.days - i * 7), e = addDays(s, len - 1);
@@ -783,9 +784,28 @@ const r2 = n => Math.round((Number(n) || 0) * 100) / 100;
 const lastPl = () => { try { return localStorage.getItem('jaybti-pl') === 'c' ? 'c' : 'b'; } catch (e) { return 'b'; } };
 const setLastPl = v => { try { localStorage.setItem('jaybti-pl', v === 'c' ? 'c' : 'b'); } catch (e) {} };
 const bBack = x => (x.backs || []).reduce((s, r) => s + (Number(r.amount) || 0), 0);
-const bOwed = x => r2(Math.max(0, (Number(x.amount) || 0) - bBack(x)));
+const bOwed = x => x.mv ? 0 : r2(Math.max(0, (Number(x.amount) || 0) - bBack(x)));
 // Loans in and out of one pocket that is not a month ('save' or 'f:<id>'), minus what was paid back.
 const borNet = k => (SAV.bor || []).reduce((s, x) => s + (x.to === k ? 1 : x.from === k ? -1 : 0) * ((Number(x.amount) || 0) - bBack(x)), 0);
+// A transfer from this month to a fund: kept in SAV.bor with mv: true, so every total and the bank/cash parts already
+// follow it (the month goes down, the fund goes up), but it is his own decision and not a loan: nothing is owed.
+const xferIn = f => (SAV.bor || []).filter(x => x.mv && x.to === 'f:' + f.id).reduce((s, x) => s + (Number(x.amount) || 0), 0);
+// Funds with a monthly refill (f.monthly) that did not get theirs in this salary month: what is missing to reach the
+// amount again (what is left in the fund counts). f.skip is the salary month he said no for.
+const refillDue = p => (SAV.funds || []).filter(f => Number(f.monthly) > 0 && f.skip !== p.key
+  && !(SAV.bor || []).some(x => x.mv && x.to === 'f:' + f.id && x.date >= p.from && x.date <= p.to))
+  .map(f => ({ f, need: r2(Number(f.monthly) - Math.max(0, fundRem(f))) })).filter(x => x.need > 0.004);
+// Categories he deleted that old expenses or budgets still point to, so they can come back with the same id. The
+// sub-items he really used come first.
+function lostCats() {
+  const n = {}, real = id => LEGACY[id] || id;
+  EXP.forEach(e => { const k = real(e.cat); (n[k] = n[k] || { c: 0, subs: [] }).c++; if (e.sub && !n[k].subs.includes(e.sub)) n[k].subs.push(e.sub); });
+  Object.entries(S.budgets || {}).forEach(([k, v]) => { if (v > 0) n[k] = n[k] || { c: 0, subs: [] }; });
+  return Object.keys(n).filter(k => !S.cats.some(c => c.id === k)).map(k => {
+    const old = (S.oldCats || []).find(c => c.id === k), c = old || DEFAULT_CATS.find(x => x.id === k);
+    return c && { cat: { ...c, subs: old ? [...(old.subs || [])] : [...new Set([...n[k].subs, ...c.subs])] }, count: n[k].c };
+  }).filter(Boolean);
+}
 const monthOwes = () => (SAV.bor || []).filter(x => x.to === 'month').reduce((s, x) => s + bOwed(x), 0);
 const pocketName = k => k === 'month' ? 'مصروف الشهر' : k === 'save' ? 'المدخرات' : String(k).startsWith('f:') ? fundLbl(k.slice(2)) : '';
 // A record gets a place only once the feature is set up, and a month record only when its date is in a month the
@@ -1023,6 +1043,7 @@ function statusCard(p, d) {
   const ask = (t, btns) => `<div class="st-backup"><span>${t}</span><span style="display:flex;gap:6px;flex:none">${btns}</span></div>`;
   const asks = [], prev = period(-1), lastR = (S.recon || []).slice(-1)[0];
   if (planned(p) > 0 && (S.got || {})[p.key] == null) asks.push(ask(`وصلك دخل هالشهر (<span class="num">${N(planned(p))}</span>)؟`, `<button class="pbtn" data-act="got-yes">وصل كامل</button><button class="pbtn" data-act="got-ask">لأ</button>`));
+  refillDue(p).forEach(({ f, need }) => asks.push(ask(`تعبئة ${esc(fundLbl(f.id))} لهالشهر: <span class="num">${N(need)}</span>`, `<button class="pbtn" data-act="refill" data-id="${esc(f.id)}">انقل</button><button class="pbtn" data-act="xfer" data-id="${esc(f.id)}">لأ / غيّر</button>`)));
   if (S.closed !== prev.key && EXP.some(e => e.date >= prev.from && e.date <= prev.to)) asks.push(ask(`تقرير ${esc(periodTitle(prev))} جاهز`, `<button class="pbtn" data-act="month-report">افتحه</button>`));
   if (EXP.length && (!S.lastReview || daysTo(S.lastReview) <= -7)) asks.push(ask('مراجعة الأسبوع: دقيقة وحدة', `<button class="pbtn" data-act="review">يلا</button>`));
   if (EXP.length && (!lastR || daysTo(lastR.date) <= -7)) asks.push(ask(`طابق جيبتك مع التطبيق: ${!lastR ? 'ولا مرة' : `صار لك ${Y(-daysTo(lastR.date))} يوم`}`, `<button class="pbtn" data-act="recon">طابق</button>`));
@@ -1198,7 +1219,7 @@ function scrSavings() {
   return html + `</div>`;
 }
 
-const extraSettings = () => `</section><div class="sec-title">الحساب</div><section class="card"><button class="row" data-act="signout"><span class="ic">${ic('lockI')}</span><span class="t"><b>تسجيل الخروج</b><small>${esc(refs.email || '')}</small></span></button><div class="row"><span class="ic">${ic('hash')}</span><span class="t"><b>النسخة</b></span><span class="val num" dir="ltr">09/12 16:33</span></div>`;
+const extraSettings = () => `</section><div class="sec-title">الحساب</div><section class="card"><button class="row" data-act="signout"><span class="ic">${ic('lockI')}</span><span class="t"><b>تسجيل الخروج</b><small>${esc(refs.email || '')}</small></span></button><div class="row"><span class="ic">${ic('hash')}</span><span class="t"><b>النسخة</b></span><span class="val num" dir="ltr">24/12 18:39</span></div>`;
 function scrSettings() {
   const r = (act, icon, title, val, extra = '') => `<button class="row" data-act="${act}" ${extra}><span class="ic">${ic(icon)}</span><span class="t"><b>${title}</b></span>${val !== undefined ? `<span class="val">${val}</span>` : ''}${ic('left', 'i chev')}</button>`;
   const sw = (key, icon, title) => `<div class="row"><span class="ic">${ic(icon)}</span><span class="t"><b>${title}</b></span><button class="sw" role="switch" aria-checked="${!!S[key]}" data-act="sw" data-k="${key}" aria-label="${title}"></button></div>`;
@@ -1235,7 +1256,10 @@ function scrSettings() {
 function scrCats() {
   let html = navBar('بنود الصرف', { back: 'settings' }) + `</header><div class="wrap" style="margin-top:14px"><section class="card">`;
   html += S.cats.map(c => `<button class="row" data-act="cat-edit" data-id="${esc(c.id)}"><span class="ic" style="color:var(--brand)">${ic(c.i)}</span><span class="t"><b>${esc(c.n)}</b><small>${c.subs.length ? esc(c.subs.join('، ')) : 'بدون بنود فرعية'}</small></span>${ic('left', 'i chev')}</button>`).join('');
-  return html + `</section><button class="btn-out" data-act="cat-edit">إضافة بند جديد</button></div>`;
+  html += `</section><button class="btn-out" data-act="cat-edit">إضافة بند جديد</button>`;
+  const lost = lostCats();
+  if (lost.length) html += `<div class="sec-title">بنود انحذفت</div><section class="card">${lost.map(({ cat, count }) => `<div class="row"><span class="ic" style="color:var(--brand)">${ic(cat.i)}</span><span class="t"><b>${esc(cat.n)}</b><small>${count ? `${Y(count)} مصروف محسوبين هلأ "أخرى"` : 'إله ميزانية بس'}</small></span><button class="pbtn" data-act="cat-back" data-id="${esc(cat.id)}">رجّعه</button></div>`).join('')}</section><p class="hint">لما ترجّع بند، مصاريفه القديمة وميزانيته بيرجعوا معه.</p>`;
+  return html + `</div>`;
 }
 function scrCommits() {
   let html = navBar('الالتزامات الشهرية', { back: 'settings' }) + `</header><div class="wrap" style="margin-top:14px">`;
@@ -1285,10 +1309,10 @@ function scrFunds() {
   let html = navBar('الصناديق', { back: 'main' }) + `</header><div class="wrap" style="margin-top:14px">`;
   html += `<div class="sec-title">صناديق الصرف</div>`;
   html += fs.length ? `<section class="card">${fs.map(f => {
-    const r = fundRem(f), a = fundTotal(f);
+    const r = fundRem(f), mon = Number(f.monthly) || 0, a = mon || fundTotal(f) + xferIn(f);
     return `<button class="goal" data-act="ledger" data-k="fund" data-id="${esc(f.id)}"><div class="gh">${esc(f.n)}<span class="led-hint">كشف الحساب ${ic('left', 'i chev')}</span></div>
       <div class="track"><i style="width:${Math.max(0, Math.min(100, pct(r, a)))}%;${r < a * .2 ? 'background:var(--red)' : ''}"></i></div>
-      <div class="gv num"><span>باقي ${N(r)}</span><span>من ${N(a)}</span></div></button>`;
+      <div class="gv num"><span>باقي ${N(r)}</span><span>${mon ? `${N(mon)} كل شهر` : `من ${N(a)}`}</span></div></button><div style="padding:0 16px 12px"><button class="pbtn" data-act="xfer" data-id="${esc(f.id)}">انقل إله من مصروف الشهر</button></div>`;
   }).join('')}</section>` : `<section class="card empty"><b>ما في صناديق</b>الصندوق مبلغ مفصول عن دخلك الشهري لهدف معيّن، زي صندوق البحث عن عمل. لما تسجّل مصروف منه بينخصم من الصندوق، مش من دخلك.</section>`;
   html += `<button class="btn-out" data-act="fund-edit">إضافة صندوق</button>`;
   const bs = Object.entries(S.budgets || {}).filter(([k, v]) => v > 0 && S.cats.some(c => c.id === k));
@@ -1322,6 +1346,7 @@ function scrLedger() {
     .forEach(x => lines.push({ date: x.date, v: Number(x.amount) || 0, t: x.note || 'فلوس إضافية', s: 'فلوس إضافية', act: 'extra-edit', id: x.id }));
   if (isFund) EXP.filter(e => e.fund === f.id).forEach(e => lines.push({ date: e.date, v: -(Number(e.amount) || 0), t: label(e), s: e.note || 'مصروف من الصندوق', act: 'exp-edit', id: e.id }));
   else SAV.moves.filter(m => m.goal === f.id).forEach(m => lines.push({ date: m.date, v: (m.type === 'in' ? 1 : -1) * (Number(m.amount) || 0), t: m.type === 'in' ? 'ادخار' : 'تحويل من المدخرات', s: m.note || '', act: 'move-edit', id: m.id }));
+  if (isFund) (SAV.bor || []).filter(x => x.mv && x.to === 'f:' + f.id).forEach(x => lines.push({ date: x.date, v: Number(x.amount) || 0, t: 'تحويل من مصروف الشهر', s: PL[x.pl] || '', act: 'xfer-edit', id: x.id }));
   const here = s => isFund ? s.k === 'fund' && s.fund === f.id : s.k === 'save' && s.goal === f.id;
   (SAV.lent || []).forEach(l => {
     if (here(lSrc(l))) lines.push({ date: l.date, v: -(Number(l.amount) || 0), t: 'ديّنت ' + l.n, s: l.note || 'دين إلك', act: 'lent-edit', id: l.id });
@@ -1341,6 +1366,7 @@ function scrLedger() {
     <span class="v num ${l.v < 0 ? 'red' : ''}">${l.v < 0 ? '-' : '+'}${N(Math.abs(l.v))}</span></button>`).join('');
   html += `<div class="row"><span class="ic">${ic(isFund ? 'wallet' : 'money')}</span><span class="t"><b>${isFund ? 'المبلغ الأساسي للصندوق' : 'كان معك قبل ما تبلّش تسجّل'}</b><small>من إعدادات ${isFund ? 'الصندوق' : 'الهدف'}${base ? '' : ' · صفر'}</small></span><span class="v num">${N(base)}</span></div></section>`;
   if (!lines.length) html += `<p class="hint">ما في حركات لسا. ${isFund ? 'لما تسجّل مصروف من هالصندوق أو تجيك فلوس إله، بتطلع هون.' : 'لما تدّخر لهالهدف أو تجيك فلوس إله، بتطلع هون.'}</p>`;
+  if (isFund) html += `<button class="btn-out" style="margin-top:12px" data-act="xfer" data-id="${esc(f.id)}">انقل إله من مصروف الشهر</button>`;
   html += `<button class="btn-out" style="margin-top:12px" data-act="${isFund ? 'fund-edit' : 'goal-edit'}" data-id="${esc(f.id)}">تعديل ${isFund ? 'الصندوق' : 'الهدف'}</button>`;
   return html + `</div>`;
 }
@@ -1784,7 +1810,7 @@ function backSheet(l) {
 /* ---------- "why this number", match your pocket, reviews, the record of changes ---------- */
 const srow = (t, s, v, cls = '') => `<div class="row"><span class="t"><b>${t}</b>${s ? `<small style="white-space:normal">${s}</small>` : ''}</span><span class="v num ${cls}">${v}</span></div>`;
 function whyLeftSheet() {
-  const p = period(ui.off), d = data(p), got = (S.got || {})[p.key], m = v => '-' + N(v);
+  const p = period(ui.off), d = data(p), got = (S.got || {})[p.key], m = v => '-' + N(v), loans = r2(d.bor + d.moved);
   openSheet(sheetHead('ليش المتبقي هيك؟') + `<div class="form"><p class="hint">حسبة ${esc(periodTitle(p))} سطر سطر: اللي دخل، ناقص اللي طلع.</p><section class="card">
     ${srow('الدخل الشهري', got == null ? 'الرقم المتوقع، لسا ما أكّدت إنه وصل' : 'اللي وصل فعلياً', '+' + N(incomeOf(p)))}
     ${d.extraIn ? srow('فلوس إضافية لمصروف الشهر', 'دعم أو هدية حطّيتها على مصروف الشهر', '+' + N(d.extraIn)) : ''}
@@ -1793,10 +1819,11 @@ function whyLeftSheet() {
     ${d.saving ? srow(d.saving > 0 ? 'الادخار' : 'سحبت من المدخرات', d.saving > 0 ? 'مصاري حطّيتها على جنب' : 'رجعت لمصروف الشهر', (d.saving > 0 ? '-' : '+') + N(Math.abs(d.saving)), d.saving > 0 ? 'red' : '') : ''}
     ${d.debtPaid ? srow('سداد ديون', 'الدفعات اللي كبست عليها دفعت', m(d.debtPaid), 'red') : ''}
     ${d.lent ? srow(d.lent > 0 ? 'ديّنت ناس' : 'رجعولك ديون', 'مش مصروف', (d.lent > 0 ? '-' : '+') + N(Math.abs(d.lent)), d.lent > 0 ? 'red' : '') : ''}
-    ${d.bor ? srow(d.bor > 0 ? 'سلفة من جيبة تانية إلك' : 'رجّعت سلفة لجيبة تانية', 'مش دخل ولا مصروف: بتنرد', (d.bor > 0 ? '+' : '-') + N(Math.abs(d.bor)), d.bor < 0 ? 'red' : '') : ''}
+    ${d.moved ? srow('نقلت لصناديقك', 'مش مصروف: لسا معك، بس بجيبة تانية', m(d.moved), 'red') : ''}
+    ${Math.abs(loans) > 0.004 ? srow(loans > 0 ? 'سلفة من جيبة تانية إلك' : 'رجّعت سلفة لجيبة تانية', 'مش دخل ولا مصروف: بتنرد', (loans > 0 ? '+' : '-') + N(Math.abs(loans)), loans < 0 ? 'red' : '') : ''}
     ${srow('المتبقي من الدخل', d.left < 0 ? 'تحت الصفر: صرفت أكثر من اللي دخل' : '', N(d.left), d.left < 0 ? 'red' : '')}</section>
     ${p.cur && planned(p) > 0 ? `<button class="btn-out" data-act="got-ask">الدخل اللي وصل غير هيك؟</button>` : ''}
-    <p class="hint">الفلوس اللي راحت للمدخرات أو لصندوق، ومصاريف الصناديق، مش داخلة هون. إلها حسابها لحالها.</p></div>`, { kind: 'why' });
+    <p class="hint">الفلوس الإضافية اللي حطّيتها عالمدخرات أو على صندوق، ومصاريف الصناديق، مش داخلة هون. إلها حسابها لحالها.</p></div>`, { kind: 'why' });
 }
 function whyDaySheet() {
   const p = period(0), d = data(p), b = dayBudget(p, d);
@@ -1914,6 +1941,7 @@ function monthReportSheet() {
     ${srow('اللي دخل', d.extraIn ? `منه ${N(d.extraIn)} فلوس إضافية` : '', N(d.income))}
     ${srow('المصاريف', `يومية ${N(d.spentVar)} · التزامات ${N(d.commitTotal)}${r.prevSpent != null ? ` · الشهر اللي قبله ${N(r.prevSpent)}` : ''}`, N(d.spent))}
     ${d.debtPaid ? srow('سداد ديون', '', N(d.debtPaid)) : ''}${d.saving ? srow(d.saving > 0 ? 'ادّخرت' : 'سحبت من المدخرات', '', N(Math.abs(d.saving))) : ''}
+    ${d.moved ? srow('نقلت لصناديقك', 'مش مصروف', N(d.moved)) : ''}
     ${r.fund ? srow('صرفت من الصناديق', 'مش من دخل الشهر', N(r.fund)) : ''}
     ${srow('المتبقي', '', N(d.left), d.left < 0 ? 'red' : '')}</section>
     ${r.top.length ? `<div class="sec-title">أكثر ٣ بنود</div><section class="card">${r.top.map(t => srow(esc(t.n), `${Y(pct(t.v, d.spent))}٪ من المصاريف`, N(t.v))).join('')}</section>` : ''}
@@ -1948,10 +1976,23 @@ function payDaySheet(key) {
 function fundSheet(f) {
   openSheet(sheetHead(f ? 'تعديل صندوق' : 'صندوق جديد', 'fund-save') + `<div class="form">
     <div class="f"><label for="fN">اسم الصندوق</label><input id="fN" type="text" maxlength="30" value="${esc(f?.n || '')}" placeholder="البحث عن عمل"></div>
-    <div class="f"><label for="fA">المبلغ</label><input id="fA" class="num" type="text" inputmode="decimal" value="${esc(f?.amount ?? '')}"></div>
+    ${f ? '' : `<div class="f"><label>المصاري من وين؟</label><div class="seg" id="fSrc" data-v="m"><button type="button" data-act="seg" data-v="m" aria-pressed="true">مصروف الشهر</button><button type="button" data-act="seg" data-v="n" aria-pressed="false">مصاري تانية</button></div></div>`}
+    <div class="f"><label for="fA">${f ? 'المبلغ الأساسي' : 'المبلغ'}</label><input id="fA" class="num" type="text" inputmode="decimal" value="${esc(f?.amount ?? '')}" placeholder="0"></div>
+    <div class="f"><label for="fM">تعبئة كل شهر</label><input id="fM" class="num" type="text" inputmode="decimal" value="${esc(f?.monthly || '')}" placeholder="اختياري، مثلاً 300"></div>
     ${!f || f.pl ? plPick('fPl', f?.pl || 'b', 'مصاريه') : ''}
-    <p class="hint">${f ? `صرفت منه <span class="num">${N(fundSpent(f.id))}</span>. إذا زدت عليه فلوس، كبّر المبلغ.` : 'لما تسجّل مصروف، اختار "الصرف من" هالصندوق فوق قائمة البنود، وما بينخصم من دخلك الشهري.'}</p>
+    <p class="hint">${f ? `صرفت منه <span class="num">${N(fundSpent(f.id))}</span>. المبلغ الأساسي مصاري من برّا الشهر. إذا بدك تزيد عليه من مصروف الشهر، استعمل "انقل إله من مصروف الشهر" مش هون.` : 'لما تسجّل مصروف، اختار "الصرف من" هالصندوق فوق قائمة البنود، وما بينخصم من دخلك الشهري. "مصروف الشهر": المبلغ بينقص من مصروفك وبينحط بالصندوق. "مصاري تانية": مصاري مش محسوبة بمصروف الشهر.'}</p>
+    <p class="hint">التعبئة الشهرية: أول كل شهر بسألك بالشاشة الرئيسية، وبكبسة وحدة بكمّل الصندوق للمبلغ. إذا ضل فيه شي من الشهر اللي قبله، بنقل الناقص بس.</p>
     <p class="err" id="sErr"></p>${f ? '<button class="danger" data-act="fund-del">حذف الصندوق</button>' : ''}</div>`, { kind: 'fund', id: f?.id });
+}
+// Moves money from this month to a fund, or changes / takes back a transfer made this month (x).
+function xferSheet(f, x) {
+  const p = period(0), due = x ? null : refillDue(p).find(d => d.f.id === f.id), old = x && !(x.date >= p.from && x.date <= p.to);
+  openSheet(sheetHead(x ? 'تعديل التحويل' : 'انقل لـ' + esc(fundLbl(f.id)), old ? undefined : 'xfer-save') + `<div class="form">
+    <p class="hint" style="font-size:15px;color:var(--ink)">${old ? `نقلت <b class="num">${N(x.amount)}</b> بـ ${dmy(parseISO(x.date))}. هاد من شهر خلص، فما بينعدّل.` : `باقي بمصروف الشهر <b class="num">${N(data(p).left)}</b>، وبالصندوق <b class="num">${N(fundRem(f))}</b>.`}</p>
+    ${old ? '' : `<div class="f"><label for="xfA">المبلغ</label><input id="xfA" class="big-amt num" type="text" inputmode="decimal" value="${esc(x ? x.amount : due ? due.need : '')}" placeholder="0.00"></div>
+    ${x ? '' : plPick('xfPl', 'b', 'المصاري وين؟')}
+    <p class="hint">بينقص من مصروف الشهر وبيزيد بالصندوق. مش مصروف، ودخلك ما بيتغيّر.</p>`}
+    <p class="err" id="sErr"></p>${x && !old ? '<button class="danger" data-act="xfer-del">رجّع كل المبلغ لمصروف الشهر</button>' : ''}${due ? '<button class="btn-out" data-act="refill-skip">مش هالشهر</button>' : ''}</div>`, { kind: 'xfer', fund: f.id, id: x?.id });
 }
 function planSheet() {
   const P = planOf();
@@ -2053,9 +2094,10 @@ function borBackSheet(x) {
 // Every withdrawal, deposit and loan between pockets, newest first, each one deletable.
 function plListSheet() {
   const xs = [...(SAV.atm || []).map(a => ({ ...a, z: 'atm' })), ...(SAV.bor || []).map(b => ({ ...b, z: 'bor' }))].sort((a, b) => b.date.localeCompare(a.date));
-  openSheet(sheetHead('حركات البنك والكاش') + `<div class="form"><p class="hint">السحب والإيداع والسلف بين جيوبك. المصاريف كل واحد بمكانه (بنك أو كاش) بالشاشة الرئيسية.</p>
+  openSheet(sheetHead('حركات البنك والكاش') + `<div class="form"><p class="hint">السحب والإيداع والسلف والتحويلات بين جيوبك. المصاريف كل واحد بمكانه (بنك أو كاش) بالشاشة الرئيسية.</p>
     ${xs.length ? `<section class="card">${xs.map(x => x.z === 'atm'
       ? `<div class="row"><span class="t"><b>${x.k === 'w' ? '🏧 سحبت من الصراف' : 'أودعت بالبنك'} · ${esc(pocketName(x.p))}</b><small>${dmy(parseISO(x.date))}${x.fee ? ` · عمولة ${N(x.fee)}` : ''}</small></span><span class="v num">${N(x.amount)}</span><button type="button" class="x" style="font-size:14px" data-act="atm-del" data-id="${esc(x.id)}">حذف</button></div>`
+      : x.mv ? `<div class="row"><span class="t"><b>تحويل من ${esc(pocketName(x.from))} لـ${esc(pocketName(x.to))}</b><small>${dmy(parseISO(x.date))} · ${PL[x.pl] || ''}</small></span><span class="v num">${N(x.amount)}</span></div>`
       : `<div class="row"><span class="t"><b>سلفة من ${esc(pocketName(x.from))} لـ${esc(pocketName(x.to))}</b><small>${dmy(parseISO(x.date))} · ${PL[x.pl] || ''} · ${bOwed(x) > 0.004 ? 'باقي ' + N(bOwed(x)) : 'رجعت كلها ✓'}</small></span><span class="v num">${N(x.amount)}</span><button type="button" class="x" style="font-size:14px" data-act="bor-del" data-id="${esc(x.id)}">حذف</button></div>`).join('')}</section>`
       : '<section class="card empty"><b>ما في حركات لسا</b>لما تسحب من الصراف أو تودع، سجّلها من "وين مصاريك".</section>'}</div>`, { kind: 'pllist' });
 }
@@ -2261,6 +2303,30 @@ async function init() {
 }
 
 /* ---------- actions ---------- */
+// The transfer itself. before() runs just before it is saved (a new fund is created there, so cancelling leaves nothing).
+function xferRun(f, amount, pl, before) {
+  const left = data(period(0)).left;
+  if (amount > left + 0.004) return err(`باقي بمصروف الشهر ${N(Math.max(0, left))} بس`);
+  return guardRun({ p: 'month', pl, amount, date: iso(today()), what: 'التحويل للصندوق', canSwitch: true }, async pl2 => {
+    if (before) before();
+    SAV.bor = [...(SAV.bor || []), { id: uid(), date: iso(today()), amount, from: 'month', to: 'f:' + f.id, pl: pl2 || '', backs: [], mv: true }];
+    logIt(`نقلت ${N(amount)} من مصروف الشهر لـ${fundLbl(f.id)}`);
+    closeSheet(); ding(); try { await saveSav(); toast(`انتقل ${N(amount)} للصندوق ✓`); } catch (e) { toast('ما انحفظ'); }
+  });
+}
+// Changes a transfer made this month; a = 0 takes it all back. Money already spent from the fund cannot come back.
+async function xferChange(id, f, a) {
+  const x = (SAV.bor || []).find(y => y.id === id); if (!x) return closeSheet();
+  const diff = r2(a - x.amount), k = x.pl === 'c' ? 'c' : 'b', pn = placesNow(), mk = pn.by['p:' + pn.cur.key], fk = pn.by['f:' + f.id];
+  const room = o => plOn() ? Math.min(o.t, o[k]) : o.t;
+  if (diff > 0 && diff > Math.min(data(period(0)).left, room(mk)) + 0.004) return err('مصروف الشهر ما بيكفي لهالزيادة');
+  if (diff < 0 && -diff > room(fk) + 0.004) return err(`في مصاري انصرفت من الصندوق. بترجّع لحد ${N(Math.max(0, room(fk)))} بس`);
+  const was = SAV.bor;
+  SAV.bor = a > 0 ? was.map(y => y.id === id ? { ...y, amount: a } : y) : was.filter(y => y.id !== id);
+  logIt(`تعديل تحويل لـ${fundLbl(f.id)}: ${N(x.amount)} ← ${N(a)}`);
+  closeSheet(); try { await saveSav(); } catch (e) { toast('ما انحفظ'); }
+  undoToast(a > 0 ? 'اتعدّل التحويل' : 'رجعت المصاري لمصروف الشهر', async () => { SAV.bor = was; await saveSav(); });
+}
 const A = {
   // Brings back what was just deleted (the toast shows the button for a few seconds).
   undo: async () => { const f = undoFn; undoFn = null; $('toast').hidden = true; if (!f) return; try { await f(); toast('رجع زي ما كان'); } catch (e) { toast('ما قدرت أرجّعه'); } },
@@ -2464,8 +2530,17 @@ const A = {
   'cat-del': async b => {
     if (b.dataset.sure !== '1') { b.dataset.sure = '1'; b.textContent = 'المصاريف القديمة بتنحسب "أخرى". اكبس للتأكيد'; return; }
     const old = S.cats.find(x => x.id === sheetCtx.id), at = S.cats.indexOf(old);
+    if (old) S.oldCats = [...(S.oldCats || []).filter(x => x.id !== old.id), old].slice(-20);
     S.cats = S.cats.filter(x => x.id !== sheetCtx.id); closeSheet(); try { await saveSettings(); } catch (e) {}
     if (old) undoToast('انحذف البند', async () => { const c = [...S.cats]; c.splice(at, 0, old); S.cats = c; await saveSettings(); });
+  },
+  // Brings a deleted category back with its old id, so its expenses and its budget belong to it again.
+  'cat-back': async b => {
+    const l = lostCats().find(x => x.cat.id === b.dataset.id); if (!l) return render();
+    const at = DEFAULT_CATS.findIndex(c => c.id === l.cat.id), cs = [...S.cats];
+    cs.splice(at < 0 ? cs.length : Math.min(at, cs.length), 0, l.cat); S.cats = cs;
+    S.oldCats = (S.oldCats || []).filter(c => c.id !== l.cat.id);
+    try { await saveSettings(); toast(`رجع بند ${l.cat.n} ✓`); } catch (e) { toast('ما انحفظ'); }
   },
   'commit-edit': b => commitSheet(b.dataset.id ? S.commitments.find(c => c.id === b.dataset.id) : null),
   'commit-save': async () => {
@@ -2742,20 +2817,56 @@ const A = {
   ledger: b => { ui.led = { kind: b.dataset.k, id: b.dataset.id, back: ui.screen }; ui.screen = 'ledger'; render(); window.scrollTo(0, 0); },
   'fund-edit': b => fundSheet(b.dataset.id ? (SAV.funds || []).find(f => f.id === b.dataset.id) : null),
   'fund-save': async () => {
-    const n = $('fN').value.trim(), a = parseNum($('fA').value);
-    if (!n) return err('اكتب اسم الصندوق'); if (!(a > 0)) return err('اكتب المبلغ');
-    const was = sheetCtx.id && SAV.funds.find(x => x.id === sheetCtx.id), f = { id: sheetCtx.id || uid(), n, amount: a };
+    const n = $('fN').value.trim(), a = r2(parseNum($('fA').value.trim() || '0')), mv = $('fM').value.trim(), monthly = mv ? r2(parseNum(mv)) : 0;
+    if (!n) return err('اكتب اسم الصندوق');
+    if (!Number.isFinite(parseNum($('fA').value.trim() || '0')) || a < 0) return err('المبلغ لازم يكون رقم');
+    if ((mv && !Number.isFinite(parseNum(mv))) || monthly < 0) return err('التعبئة الشهرية لازم تكون رقم');
+    // A new fund filled from this month starts at zero and gets its money as a transfer.
+    if (!sheetCtx.id && $('fSrc')?.dataset.v !== 'n') {
+      const nf = { id: uid(), n, amount: 0, ...(monthly ? { monthly } : {}) };
+      const make = () => { SAV.funds = [...(SAV.funds || []), nf]; };
+      if (!(a > 0)) { make(); closeSheet(); try { await saveSav(); } catch (e) { toast('ما انحفظ'); } return; }
+      return xferRun(nf, a, plGet('fPl'), make);
+    }
+    const was = sheetCtx.id && SAV.funds.find(x => x.id === sheetCtx.id), f = { id: sheetCtx.id || uid(), n, amount: a, ...(monthly ? { monthly } : {}), ...(was?.skip ? { skip: was.skip } : {}) };
     const pl = !was || was.pl ? plFor('f:' + f.id, iso(today()), plGet('fPl')) : undefined; if (pl) f.pl = pl;
     if (was && was.amount !== a) logIt(`تعديل مبلغ صندوق ${n}: ${N(was.amount)} ← ${N(a)}`);
     SAV.funds = sheetCtx.id ? SAV.funds.map(x => x.id === f.id ? f : x) : [...(SAV.funds || []), f];
     closeSheet(); try { await saveSav(); } catch (e) { toast('ما انحفظ'); }
   },
   'fund-del': async b => {
-    const left = plOn() ? placesNow().by['f:' + sheetCtx.id] : null;
-    if (b.dataset.sure !== '1') { b.dataset.sure = '1'; b.textContent = left && (Math.abs(left.b) > 0.004 || Math.abs(left.c) > 0.004) ? `فيه 🏦 ${N(left.b)} و💵 ${N(left.c)} رح يختفوا من الحساب. انقلهم أول، أو اكبس للتأكيد` : 'المصاريف اللي منه بتضل مسجلة. اكبس للتأكيد'; return; }
+    // What is left of the money moved from this month goes back to it; only money from elsewhere disappears.
+    const id = sheetCtx.id, cur = period(0), pk = placesNow().by['f:' + id], part = { b: plOn() ? pk?.b || 0 : pk?.t || 0, c: plOn() ? pk?.c || 0 : 0 }, bor0 = SAV.bor || [];
+    const bor1 = bor0.map(x => {
+      if (!x.mv || x.to !== 'f:' + id || x.date < cur.from || x.date > cur.to) return x;
+      const k = x.pl === 'c' ? 'c' : 'b', back = r2(Math.min(Number(x.amount) || 0, Math.max(0, part[k]))); part[k] = r2(part[k] - back);
+      return back > 0 ? { ...x, amount: r2(x.amount - back) } : x;
+    }).filter(x => !x.mv || x.amount > 0.004);
+    const backs = r2(bor0.reduce((s, x) => s + (Number(x.amount) || 0), 0) - bor1.reduce((s, x) => s + (Number(x.amount) || 0), 0));
+    const left = plOn() ? part : null;
+    if (b.dataset.sure !== '1') { b.dataset.sure = '1'; b.textContent = (backs > 0 ? `بيرجع ${N(backs)} لمصروف الشهر. ` : '') + (left && (Math.abs(left.b) > 0.004 || Math.abs(left.c) > 0.004) ? `فيه 🏦 ${N(left.b)} و💵 ${N(left.c)} رح يختفوا من الحساب. انقلهم أول، أو اكبس للتأكيد` : 'المصاريف اللي منه بتضل مسجلة. اكبس للتأكيد'); return; }
     const old = SAV.funds.find(x => x.id === sheetCtx.id);
-    SAV.funds = SAV.funds.filter(x => x.id !== sheetCtx.id); closeSheet(); if (old) logIt(`حذف صندوق: ${old.n} ${N(old.amount)}`); try { await saveSav(); } catch (e) {}
-    if (old) undoToast('انحذف الصندوق', async () => { SAV.funds = [...(SAV.funds || []), old]; await saveSav(); });
+    SAV.bor = bor1; SAV.funds = SAV.funds.filter(x => x.id !== id); closeSheet(); if (old) logIt(`حذف صندوق: ${old.n} ${N(old.amount)}`); try { await saveSav(); } catch (e) {}
+    if (old) undoToast('انحذف الصندوق', async () => { SAV.bor = bor0; SAV.funds = [...(SAV.funds || []), old]; await saveSav(); });
+  },
+  xfer: b => { const f = (SAV.funds || []).find(x => x.id === b.dataset.id); if (f) xferSheet(f); },
+  'xfer-edit': b => { const x = (SAV.bor || []).find(y => y.id === b.dataset.id), f = x && (SAV.funds || []).find(y => 'f:' + y.id === x.to); if (f) xferSheet(f, x); },
+  'xfer-save': async () => {
+    const f = (SAV.funds || []).find(y => y.id === sheetCtx.fund); if (!f) return closeSheet();
+    const a = r2(parseNum($('xfA').value)); if (!(a > 0)) return err('اكتب المبلغ');
+    return sheetCtx.id ? xferChange(sheetCtx.id, f, a) : xferRun(f, a, plGet('xfPl'));
+  },
+  'xfer-del': async () => { const f = (SAV.funds || []).find(y => y.id === sheetCtx.fund); return f ? xferChange(sheetCtx.id, f, 0) : closeSheet(); },
+  refill: b => {
+    const d = refillDue(period(0)).find(x => x.f.id === b.dataset.id); if (!d) return render();
+    const pk = placesNow().by['p:' + period(0).key];
+    // Not enough left, or not in the bank: open the sheet so he chooses.
+    if (d.need > data(period(0)).left + 0.004 || (plOn() && pk && pk.b < d.need - 0.004)) return xferSheet(d.f);
+    return xferRun(d.f, d.need, plOn() ? 'b' : '');
+  },
+  'refill-skip': async () => {
+    const k = period(0).key; SAV.funds = (SAV.funds || []).map(f => f.id === sheetCtx.fund ? { ...f, skip: k } : f);
+    closeSheet(); try { await saveSav(); toast('تمام، بسألك الشهر الجاي'); } catch (e) { toast('ما انحفظ'); }
   },
   'plan-edit': () => planSheet(),
   'plan-save': async () => {
